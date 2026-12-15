@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#ffffff" />
+    <title>Hidden Marketplace</title>
+    <meta
+      name="description"
+      content="Browse digital tools, software and subscriptions at Hidden Marketplace. Sign in with Telegram to purchase and manage your orders."
+    />
+    <link rel="icon" href="/mark.svg" />
+    <link rel="preload" as="font" type="font/woff2" href="/jakarta.woff2" crossorigin />
+    <link rel="stylesheet" href="/store.css" />
+    <script defer src="/store.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap bar">
+        <a class="brand" href="/"
+          ><img src="/mark.svg" width="37" height="37" alt="" />Hidden<span>Market</span></a
+        >
+        <nav id="nav"></nav>
+        <div id="auth"></div>
+      </div>
+    </header>
+    <main class="wrap" id="app"><p class="empty">Opening the store…</p></main>
+    <footer class="wrap">
+      <span>© Hidden Marketplace</span
+      ><a id="support" target="_blank" rel="noopener">Telegram support</a>
+    </footer>
+    <dialog id="modal" aria-labelledby="dialog-title"><div id="sheet"></div></dialog>
+    <div id="notice" role="status" hidden></div>
+  </body>
+</html>

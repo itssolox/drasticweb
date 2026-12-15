@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: hidden-market-web
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -u render_web.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: D1_WORKER_URL
+        sync: false
+      - key: D1_WORKER_TOKEN
+        sync: false
+      - key: SUPPLIER_ENCRYPTION_KEY
+        sync: false
+      - key: BINANCE_API_KEY
+        sync: false
+      - key: BINANCE_API_SECRET
+        sync: false
+      - key: BINANCE_UID
+        sync: false
+      - key: SUPPORT_HANDLE
+        sync: false
