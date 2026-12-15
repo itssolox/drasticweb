@@ -65,6 +65,64 @@ const text = (s) =>
       .replaceAll('**', '')
       .replaceAll('__', ''),
   );
+const descriptionInline = (line) =>
+  esc(line.replace(/\[([^\]]+)\]\(emoji\/\d+\)/g, '$1'))
+    .replace(/\*\*([^*]+)\*\*|__([^_]+)__|`([^`]+)`/g, (_, bold, italic, code) => {
+      if (bold) return `<strong>${bold.trim()}</strong>`;
+      if (italic) return `<em>${italic.trim()}</em>`;
+      return `<code>${code}</code>`;
+    });
+
+function productDescription(p) {
+  const lines = (p.description || '')
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*(?:>\s*)+/, '').trim())
+    .filter((line) => !/^(\p{Extended_Pictographic}\uFE0F?)(?:\s*\1){3,}$/u.test(line));
+  const intro = lines.findIndex(Boolean);
+  if (intro < 0) return '';
+  const title = lines[intro].replace(/^[\p{Extended_Pictographic}\uFE0F\s]+/u, '').replace(/\*\*|__/g, '').trim();
+  if (title.toLowerCase() === p.name.trim().toLowerCase()) lines.splice(intro, 1);
+
+  const sections = [];
+  let paragraph = [];
+  let list = null;
+  const flushParagraph = () => {
+    if (paragraph.length) sections.push(`<p>${paragraph.map(descriptionInline).join('<br>')}</p>`);
+    paragraph = [];
+  };
+  const flushList = () => {
+    if (!list) return;
+    sections.push(`<${list.tag}${list.tag === 'ol' && list.start !== 1 ? ` start="${list.start}"` : ''}>${list.items
+      .map((item) => `<li>${item.map(descriptionInline).join('<br>')}</li>`)
+      .join('')}</${list.tag}>`);
+    list = null;
+  };
+
+  for (const [index, line] of lines.entries()) {
+    if (!line) {
+      flushParagraph();
+      if (!/^\d+[.)]\s|^[-*•]\s/.test(lines.slice(index + 1).find(Boolean) || '')) flushList();
+      continue;
+    }
+    if (/^(?:[❞❝]\s*)?(?:\*\*|__)?description\s*:(?:\*\*|__)?$/i.test(line)) continue;
+    const item = line.match(/^(?:(\d{1,4})[.)]|[-*•])\s+(.*)$/);
+    if (item) {
+      flushParagraph();
+      const tag = item[1] ? 'ol' : 'ul';
+      if (list?.tag !== tag) flushList();
+      list ||= { tag, start: Number(item[1]), items: [] };
+      list.items.push([item[2]]);
+    } else if (list && lines[index - 1]) {
+      list.items.at(-1).push(line);
+    } else {
+      flushList();
+      paragraph.push(line);
+    }
+  }
+  flushParagraph();
+  flushList();
+  return sections.length ? `<div class="description">${sections.join('')}</div>` : '';
+}
 function toast(msg) {
   const el = $('#notice');
   el.textContent = msg;
@@ -242,7 +300,7 @@ function checkout() {
   const canBuy = available(p) && !shop.maintenance;
   dialog(
     p.name,
-    `${art(p)}<p class="text">${text(p.description)}</p><div class="row"><span class="badge">${delivery(p)}</span>
+    `${art(p)}${productDescription(p)}<div class="row"><span class="badge">${delivery(p)}</span>
  ${available(p) ? `<span class="muted">${stockLabel(p)}</span>` : ''}
  ${p.warranty_days ? `<span class="muted">${p.warranty_days}-day warranty</span>` : ''}</div>
  ${p.learn_more ? `<details><summary>Learn more</summary><p class="text">${text(p.learn_more)}</p></details>` : ''}
@@ -408,8 +466,41 @@ function editor(id) {
  <label>Category<select name="category">${option(0, 'Other', p.category_id)}${shop.categories.map((c) => option(c.id, c.name, p.category_id)).join('')}</select></label>
  ${p.id ? `<input type="hidden" name="fulfillment" value="${esc(p.fulfillment)}">` : '<label>Delivery<select name="fulfillment"><option value="instant">Instant stock</option><option value="manual">Email invite</option></select></label>'}
  ${input('Warranty in days', 'warranty', p.warranty_days || 0, 'type="number" min="0" max="36500" required')}
- ${tick('Published', p.active)}${submit('Save product')}</form>`,
+ ${tick('Published', p.active)}${submit('Save product')}</form>
+ ${p.id ? `<form data-form="product-photo" data-key="${p.id}">
+ ${p.image ? art(p) : ''}
+ <label>Product photo<input name="photo" type="file" accept="image/jpeg,image/png,image/webp" required></label>
+ ${submit(p.image ? 'Replace photo' : 'Upload photo')}</form>` : ''}`,
   );
+}
+
+async function encodeProductPhoto(file) {
+  if (!file?.size || file.size > 12 * 1024 * 1024) {
+    throw new Error('Choose an image up to 12 MB.');
+  }
+  let image;
+  try {
+    image = await createImageBitmap(file);
+  } catch {
+    throw new Error('Choose a valid JPG, PNG or WebP image.');
+  }
+  try {
+    const canvas = document.createElement('canvas');
+    const scale = Math.min(1, 1100 / image.width, 700 / image.height);
+    canvas.width = Math.max(1, Math.round(image.width * scale));
+    canvas.height = Math.max(1, Math.round(image.height * scale));
+    const context = canvas.getContext('2d', { alpha: false });
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    for (const quality of [0.86, 0.72, 0.55, 0.4, 0.25]) {
+      const encoded = canvas.toDataURL('image/jpeg', quality).split(',')[1];
+      if (encoded && encoded.length <= 120000) return encoded;
+    }
+    throw new Error('The photo is too large. Try a smaller image.');
+  } finally {
+    image.close();
+  }
 }
 async function adminPage() {
   admin = await api('admin');
@@ -731,6 +822,8 @@ async function formAction(form, d) {
         category: +d.category,
         warranty: +d.warranty,
       });
+    case 'product-photo':
+      return adminSave(action, { id: +key, photo: await encodeProductPhoto(d.photo) });
     case 'category':
       return adminSave(action, d);
     case 'stock':

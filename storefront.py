@@ -2,6 +2,8 @@
 
 import asyncio
 import base64
+import binascii
+import io
 import json
 import logging
 import re
@@ -11,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from aiohttp import web
+from PIL import Image
 import deployment
 import shared_store
 from binance_pay import BinancePayError
@@ -234,8 +237,8 @@ class Storefront:
         app = web.Application(middlewares=[headers], client_max_size=128 * 1024)
         if not self.origin:
             return app
+        await shared_store.initialize()
         if self.shared:
-            await shared_store.initialize()
             await shared_store.web_settings(self)
         await self.payments.init()
         for url in ("/", "/orders", "/wallet", "/admin", r"/p/{pid:\d+}"):
@@ -253,15 +256,22 @@ class Storefront:
     async def asset(self, request):
         return web.FileResponse(PUBLIC / request.path[1:])
 
+    async def product_artwork(self, pid):
+        return await shared_store.artwork(pid)
+
     async def image(self, request):
         pid = request.match_info["pid"]
         if len(pid) > 12:
             raise web.HTTPNotFound()
         product = await self.h.get_product(int(pid))
-        if not product or not product["active"] or not product.get("image_file_id"):
+        if not product or not product.get("image_file_id"):
             raise web.HTTPNotFound()
+        if not product["active"]:
+            user = await self.user(request)
+            if not user or user["user_id"] not in self.h.ADMIN_IDS:
+                raise web.HTTPNotFound()
         if str(product["image_file_id"]).startswith("d1/"):
-            content = await shared_store.artwork(int(pid))
+            content = await self.product_artwork(int(pid))
             if not content:
                 raise web.HTTPNotFound()
             return web.Response(body=content, content_type="image/jpeg")
@@ -535,6 +545,16 @@ class Storefront:
             )
         elif action == "admin-category":
             note = str(await h.create_category(field(data, "name", 80)))
+        elif action == "admin-product-photo":
+            pid = integer(data.get("id"))
+            check(await h.get_product(pid), "Product not found.", 404)
+            encoded = field(data, "photo", 120000)
+            try:
+                photo = base64.b64decode(encoded, validate=True)
+                await shared_store.save_artwork(pid, io.BytesIO(photo))
+            except (binascii.Error, OSError, ValueError, Image.DecompressionBombError):
+                raise Problem("Choose a valid product photo.") from None
+            note = str(pid)
         elif action == "admin-product":
             pid = integer(data.get("id"), minimum=0)
             name = field(data, "name", 150)

@@ -630,6 +630,23 @@ label.tick {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.description {
+  display: grid;
+  gap: 10px;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+.description p,
+.description ol,
+.description ul {
+  margin: 0;
+}
+.description ol,
+.description ul {
+  display: grid;
+  gap: 8px;
+  padding-inline-start: 1.45rem;
+}
 .full {
   width: 100%;
 }

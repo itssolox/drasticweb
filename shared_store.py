@@ -319,10 +319,10 @@ def _artwork_cache(pid):
 
 async def local_artwork(pid):
     path = _artwork_cache(pid)
-    if not path.is_file():
-        image = await artwork(pid)
-        if not image:
-            return ""
+    image = await artwork(pid)
+    if not image:
+        return ""
+    if not path.is_file() or path.read_bytes() != image:
         path.parent.mkdir(exist_ok=True, parents=True)
         path.write_bytes(image)
     return str(path)
