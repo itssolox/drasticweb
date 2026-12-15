@@ -243,7 +243,10 @@ class Storefront:
         await self.payments.init()
         for url in ("/", "/orders", "/wallet", "/admin", r"/p/{pid:\d+}"):
             app.router.add_get(url, self.page)
-        for name in ("store.css", "store.js", "hero.svg", "mark.svg", "jakarta.woff2", "FONT-LICENSE.txt"):
+        for name in (
+            "store.css", "store.js", "theme.js", "hero.svg", "market.svg", "mark.svg",
+            "jakarta.woff2", "FONT-LICENSE.txt",
+        ):
             app.router.add_get("/" + name, self.asset)
         app.router.add_get(r"/images/{pid:\d+}.jpg", self.image)
         app.router.add_get("/api/{action}", self.api)

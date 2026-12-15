@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 510 152" fill="white" fill-rule="evenodd">
+  <title>Hidden Marketplace</title>
+  <defs>
+    <path id="d" d="M0 0H47C74 0 89 12 89 37S74 74 47 74H0ZM25 17V57H43C57 57 63 51 63 37S57 17 43 17Z"/>
+    <path id="e" d="M0 0H73V16H24V29H69V44H24V58H74V74H0Z"/>
+    <path id="a" d="M0 66 29 0H56L85 66H61L56 53H28L23 66ZM34 38H50L42 16Z"/>
+  </defs>
+  <path d="M0 0H25V27H62V0H87V74H62V46H25V74H0ZM101 0H126V74H101Z"/>
+  <use href="#d" x="140"/>
+  <use href="#d" x="239"/>
+  <use href="#e" x="338"/>
+  <path d="M422 0H450L486 43V0H510V74H482L446 31V74H422Z"/>
+  <g transform="translate(0 86) scale(.875 1)">
+    <path d="M0 66V0H31L44 40 58 0H88V66H68V20L52 66H36L20 20V66Z"/>
+    <use href="#a" x="90"/>
+    <path d="M178 0H225C243 0 250 7 250 19Q250 32 239 35Q248 37 249 50L252 66H229L227 52Q226 44 218 44H200V66H178ZM200 15V29H219Q228 29 228 22T219 15Z"/>
+    <path d="M259 0H281V25L307 0H333L304 27 335 66H307L288 41 281 47V66H259Z"/>
+    <use href="#e" transform="translate(338) scale(.86 .892)"/>
+    <path d="M405 0H472V15H450V66H427V15H405Z"/>
+  </g>
+  <g transform="translate(406 132) scale(.27 .303)">
+    <path d="M0 0H44Q72 0 72 23T44 46H22V66H0ZM22 15V31H40Q50 31 50 23T40 15ZM79 0H101V50H141V66H79Z"/>
+    <use href="#a" x="144"/>
+    <path d="M311 25H287Q284 14 271 14C248 14 248 52 271 52Q284 52 287 41H311Q308 67 271 67C217 67 217-1 271-1Q308-1 311 25Z"/>
+    <use href="#e" transform="translate(319) scale(.89 .892)"/>
+  </g>
+</svg>

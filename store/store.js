@@ -28,18 +28,67 @@ const paths = {
   check: 'M3 12l6 6L21 6',
   person: 'M16 7a4 4 0 11-8 0 4 4 0 018 0zM4 21v-2a6 6 0 016-6h4a6 6 0 016 6v2',
   grid: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+  light: 'M17 12a5 5 0 11-10 0 5 5 0 0110 0zM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4L19 5',
+  dark: 'M21 14A9.2 9.2 0 0110 3a9.2 9.2 0 1011 11z',
+  marketplace: 'M10 3Q11 12 19 13Q11 14 10 22Q9 14 1 13Q9 12 10 3zM19 2v6m-3-3h6',
 };
 const icon = (k) =>
   k === 'telegram'
     ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M21.7 3.1c.9-.3 1.4.3 1.2 1.5l-3.6 16.1c-.2 1-1 1.3-1.9.7l-5.6-4.2-2.8 2.7c-.3.3-.5.5-1 .5l.4-5.7L18.8 5.5c.5-.4-.1-.6-.7-.2L5.3 13.4l-5-1.6c-1.1-.3-1.1-1 .2-1.5z"/></svg>'
     : `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="${paths[k]}"/></svg>`;
+function initThemes() {
+  const picker = $('#themes');
+  const trigger = picker.querySelector('summary');
+  const choices = picker.querySelectorAll('button');
+  function update() {
+    for (const choice of choices) {
+      const selected = choice.dataset.theme === document.documentElement.dataset.theme;
+      choice.setAttribute('aria-pressed', String(selected));
+      if (selected) {
+        $('#current-theme').innerHTML = choice.innerHTML;
+        trigger.setAttribute('aria-label', 'Choose theme, current theme ' + choice.textContent);
+      }
+    }
+  }
+  function close() {
+    picker.open = false;
+    trigger.focus();
+  }
+  for (const choice of choices) {
+    const theme = choice.dataset.theme;
+    choice.innerHTML = icon(theme) + '<span>' + choice.textContent + '</span>';
+    choice.onclick = () => {
+      applyTheme(theme);
+      savePreference('theme', theme);
+      update();
+      close();
+    };
+  }
+  picker.addEventListener('keydown', (event) => {
+    if (picker.open && event.key === 'Escape') close();
+  });
+  for (const event of ['click', 'focusin']) {
+    document.addEventListener(event, (e) => {
+      if (picker.open && !picker.contains(e.target)) picker.open = false;
+    });
+  }
+  window.addEventListener('storage', (event) => {
+    if (event.key === 'theme' || event.key === null) {
+      applyTheme(event.newValue);
+      update();
+    }
+  });
+  update();
+}
+initThemes();
+
 let shop,
   account,
   admin,
   tab = ['customers', 'suppliers'].includes(location.hash.slice(1))
     ? location.hash.slice(1)
     : 'products',
-  currency = localStorage.getItem('currency') === 'inr' ? 'inr' : 'usd';
+  currency = readPreference('currency') === 'inr' ? 'inr' : 'usd';
 let category = 0,
   query = '',
   sort = 'default',
@@ -219,7 +268,7 @@ const priceCurrency = (p) => (p['price_' + currency] ? currency : currency === '
 const segment = (action, current, keys) =>
   `<div class="seg">${keys.map((k) => button(action, k.toUpperCase(), k === current ? 'chosen' : '', k)).join('')}</div>`;
 function store() {
-  app.innerHTML = `<section class="hero"><img src="/hero.svg" alt=""><h1>Digital essentials<span>.</span></h1>
+  app.innerHTML = `<section class="hero"><img class="bag" src="/hero.svg" alt=""><img class="wordmark" src="/market.svg" alt="Hidden Marketplace"><h1>Digital essentials<span>.</span></h1>
  <p>Find your next app, subscription or creative tool.</p>
  <div class="search">${icon('search')}<input type="search" id="search" aria-label="Search products" placeholder="Search products" value="${esc(query)}"></div></section>
  <div class="head"><h2>Explore products</h2><div class="row">${segment('currency', currency, ['usd', 'inr'])}
@@ -655,7 +704,7 @@ async function click(action, id) {
       return page();
     case 'currency':
       currency = id;
-      localStorage.setItem('currency', id);
+      savePreference('currency', id);
       header();
       store();
       return;

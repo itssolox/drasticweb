@@ -3,7 +3,8 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#ffffff" />
+    <meta name="theme-color" content="#100b20" />
+    <script src="/theme.js"></script>
     <title>Hidden Marketplace</title>
     <meta
       name="description"
@@ -21,7 +22,22 @@
           ><img src="/mark.svg" width="37" height="37" alt="" />Hidden<span>Market</span></a
         >
         <nav id="nav"></nav>
-        <div id="auth"></div>
+        <div class="header-actions">
+          <details id="themes">
+            <summary aria-label="Choose theme" title="Choose theme">
+              <span id="current-theme"></span>
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="m3 6 5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.6" />
+              </svg>
+            </summary>
+            <div class="theme-options" role="group" aria-label="Theme">
+              <button type="button" data-theme="light">Light</button>
+              <button type="button" data-theme="dark">Dark</button>
+              <button type="button" data-theme="marketplace">Marketplace</button>
+            </div>
+          </details>
+          <div id="auth"></div>
+        </div>
       </div>
     </header>
     <main class="wrap" id="app"><p class="empty">Opening the store…</p></main>
