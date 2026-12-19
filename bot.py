@@ -1049,7 +1049,7 @@ async def list_categories() -> list[dict]:
     async with get_db() as _db:
         async with _db.execute(
             "SELECT c.*, ("
-            "  SELECT COUNT(*) FROM products p WHERE p.category_id = c.id"
+            "  SELECT COUNT(*) FROM products p WHERE p.category_id = c.id AND p.deleted_at IS NULL"
             ") AS product_count "
             "FROM categories c ORDER BY c.id"
         ) as cursor:
@@ -1103,7 +1103,7 @@ async def set_product_category(product_id: int, category_id: int | None) -> None
 
 async def count_uncategorized_products(active_only: bool = False) -> int:
     """How many products have no category (the "Other" bucket)."""
-    q = "SELECT COUNT(*) FROM products WHERE category_id IS NULL"
+    q = "SELECT COUNT(*) FROM products WHERE category_id IS NULL AND deleted_at IS NULL"
     if active_only:
         q += " AND active = 1"
     async with get_db() as db:
@@ -1141,10 +1141,10 @@ async def create_product(
         return cursor.lastrowid
 
 
-async def get_product(product_id: int) -> dict | None:
+async def get_product(product_id: int, *, include_deleted=False) -> dict | None:
     async with get_db() as db:
         async with db.execute(
-            "SELECT * FROM products WHERE id = ?", (product_id,)
+            "SELECT * FROM products WHERE id = ? AND (deleted_at IS NULL OR ?)", (product_id, int(include_deleted))
         ) as cursor:
             row = await cursor.fetchone()
         return dict(row) if row else None
@@ -1207,7 +1207,7 @@ def product_learn_more(p: dict | None) -> str:
 async def product_howto_by_id(product_id: int | None) -> str:
     if not product_id:
         return ""
-    return product_howto(await get_product(product_id))
+    return product_howto(await get_product(product_id, include_deleted=True))
 
 
 async def product_stock(product_id: int) -> int:
@@ -1260,7 +1260,7 @@ async def list_active_products(category_id: int | None = None) -> list[dict]:
         "  SELECT COUNT(*) FROM product_items pi "
         "  WHERE pi.product_id = p.id AND pi.status = 'available'"
         ") END AS stock "
-        "FROM products p WHERE p.active = 1"
+        "FROM products p WHERE p.active = 1 AND p.deleted_at IS NULL"
     )
     params: tuple = ()
     if category_id == 0:
@@ -1285,13 +1285,13 @@ async def list_all_products(category_id: int | None = None) -> list[dict]:
         "  SELECT COUNT(*) FROM product_items pi "
         "  WHERE pi.product_id = p.id AND pi.status = 'available'"
         ") END AS stock "
-        "FROM products p"
+        "FROM products p WHERE p.deleted_at IS NULL"
     )
     params: tuple = ()
     if category_id == 0:
-        q += " WHERE p.category_id IS NULL"
+        q += " AND p.category_id IS NULL"
     elif category_id is not None:
-        q += " WHERE p.category_id = ?"
+        q += " AND p.category_id = ?"
         params = (category_id,)
     q += " ORDER BY p.id"
     async with get_db() as db:
@@ -1585,7 +1585,7 @@ async def build_admin_order_view(order_id: int):
 async def set_product_active(product_id: int, active: bool) -> None:
     async with get_db() as db:
         await db.execute(
-            "UPDATE products SET active = ? WHERE id = ?",
+            "UPDATE products SET active = ? WHERE id = ? AND deleted_at IS NULL",
             (1 if active else 0, product_id),
         )
         await db.commit()
@@ -1593,12 +1593,7 @@ async def set_product_active(product_id: int, active: bool) -> None:
 
 
 async def delete_product(product_id: int) -> None:
-    async with database.connect() as db:
-        await db.batch([
-            database.statement("DELETE FROM product_items WHERE product_id=? AND status='available'", (product_id,)),
-            database.statement("DELETE FROM products WHERE id=?", (product_id,)),
-        ])
-    invalidate_shop_cache()
+    await SUPPLIERS.delete_product(product_id)
 
 
 
@@ -4214,7 +4209,7 @@ def admin_panel_buttons():
         [store_button("Website admin", "/admin")],
         [Button.inline("🛒 Shop", b"adm_shop")],
         [Button.inline("🏭 Wholesale Suppliers", b"wa:home:0")],
-        [Button.inline("🔔 Product Change Monitor", b"adm_prod_monitor")],
+        [Button.inline("🔄 Product Change Monitor", b"adm_prod_monitor")],
         [
             Button.inline("📢 Broadcast", b"adm_broadcast"),
             Button.inline("📊 Stats", b"adm_stats"),
@@ -4255,8 +4250,9 @@ def admin_shop_buttons():
         [Button.inline("➕ Add Category", b"adm_addcat")],
         [Button.inline("🧾 Recent Orders", b"adm_orders")],
         [Button.inline("🏭 Wholesale Suppliers", b"wa:home:0")],
-        [Button.inline("🔔 Product Change Monitor", b"adm_prod_monitor")],
+        [Button.inline("🔄 Product Change Monitor", b"adm_prod_monitor")],
         [Button.inline("⚠️ Low-Stock Alert", b"adm_setlowstock")],
+        [Button.inline("🗑 Delete All Products", b"adm_delall")],
         [Button.inline("🏠 Home to Admin", b"admin")],
     ]
 
@@ -5383,7 +5379,8 @@ async def notify_product_restock() -> None:
     async with get_db() as db:
         # Discard subscriptions to deleted products; hidden products remain pending.
         await db.execute(
-            "DELETE FROM product_stock_subscriptions WHERE product_id NOT IN (SELECT id FROM products)"
+            "DELETE FROM product_stock_subscriptions WHERE product_id NOT IN "
+            "(SELECT id FROM products WHERE deleted_at IS NULL)"
         )
         products = await (await db.execute(
             "SELECT DISTINCT product_id FROM product_stock_subscriptions"
@@ -6281,7 +6278,7 @@ async def on_callback(event):
         except ValueError:
             await event.answer("Invalid product.", alert=True)
             return
-        p = await get_product(pid)
+        p = await get_product(pid, include_deleted=True)
         guide = product_howto(p)
         if not guide:
             await event.answer(
@@ -6526,27 +6523,30 @@ async def on_callback(event):
             )
 
 
-        elif action == "adm_prod_monitor":
+        elif action in ("adm_prod_monitor", "adm_scan_monitor"):
             clear_admin_state(user_id)
-            try:
-                rows = await SUPPLIERS.rows(
-                    "SELECT count(*) as cnt FROM monitored_products"
-                )
-                count = rows[0]["cnt"] if rows else 0
-            except Exception:
-                count = 0
+            result = ""
+            if action == "adm_scan_monitor":
+                await event.answer("Syncing supplier catalogs…")
+                synced, failed = await PRODUCT_MONITOR.scan_all_suppliers()
+                result = f"\n\nScan complete. Suppliers synced: {synced}. Failed: {failed}."
+            stats = await SUPPLIERS.one(
+                """SELECT COUNT(*) AS suppliers, MAX(synced_at) AS latest,
+                   COUNT(last_error) AS errors,
+                   (SELECT COUNT(*) FROM products p JOIN wholesale_suppliers s
+                    ON s.id=p.supplier_id WHERE s.enabled=1) AS listings
+                   FROM wholesale_suppliers WHERE enabled=1"""
+            )
             text = (
-                "🔔 **Product Change Monitor**\n"
+                "🔄 **Product Change Monitor**\n"
                 "━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                f"**Monitored Products:** {count}\n"
-                "**Check Interval:** Every 5 minutes (automatic)\n\n"
-                "**Tracked Changes:**\n"
-                "• 📦 Product Name\n"
-                "• 📝 Description\n"
-                "• ⏳ Validity / Duration\n"
-                "• 💰 Price\n"
-                "• 🛡️ Warranty (auto code detection + conflict checking)\n\n"
-                "**Status:** 🟢 Active background monitoring"
+                f"Enabled suppliers: {stats['suppliers']}\n"
+                f"Imported products: {stats['listings']}\n"
+                f"Latest successful sync: {stats['latest'] or 'Never'}\n"
+                f"Suppliers with errors: {stats['errors']}\n\n"
+                "Every 5 minutes, supplier changes update names, descriptions, warranty, "
+                "stock, delivery and pricing silently. Custom retail prices are kept."
+                + result
             )
             rows = [
                 [Button.inline("🔄 Scan Now", b"adm_scan_monitor")],
@@ -6556,20 +6556,6 @@ async def on_callback(event):
                 ],
             ]
             await show(text, rows)
-
-        elif action == "adm_scan_monitor":
-            await event.answer(
-                "Scanning all supplier catalogs for updates…", alert=False
-            )
-            try:
-                await PRODUCT_MONITOR.scan_all_suppliers()
-                await event.answer(
-                    "✅ Scan complete! Any changes have been sent to admin.",
-                    alert=True,
-                )
-            except Exception as e:
-                await event.answer(f"Scan encountered an error: {e}", alert=True)
-
 
         elif action == "adm_setlowstock":
             ADMIN_STATE[user_id] = {
@@ -6739,6 +6725,35 @@ async def on_callback(event):
                 admin_shop_buttons(),
             )
 
+        elif action == "adm_delall":
+            clear_admin_state(user_id)
+            selection = await SUPPLIERS.listing_count()
+            count, last_id = selection["n"], selection["last_id"]
+            if not count:
+                await show("There are no products to delete.", admin_shop_buttons())
+                return
+            await show(
+                f"🗑 Delete all {count} products?\n\n"
+                "This permanently removes every published, hidden and imported listing "
+                "and all unsold stock. Orders, delivered items, categories, suppliers "
+                "and customer balances are kept. This cannot be undone.",
+                [
+                    [Button.inline("Cancel", b"adm_shop")],
+                    [Button.inline(f"Delete all {count} products", f"adm_delall_ok:{count}:{last_id}".encode())],
+                ],
+            )
+
+        elif action.startswith("adm_delall_ok:"):
+            clear_admin_state(user_id)
+            try:
+                _, count, last_id = action.split(":")
+                deleted = await SUPPLIERS.delete_all_products(int(count), int(last_id))
+            except ValueError:
+                await show("The product list changed. Review it before deleting.", admin_shop_buttons())
+                return
+            await log_admin_action(user_id, None, "shop_delete_all", None, f"count={deleted}")
+            await show(f"Deleted {deleted} products and their unsold stock.", admin_shop_buttons())
+
         elif action == "adm_products":
             clear_admin_state(user_id)
             cats = await list_categories()
@@ -6763,6 +6778,7 @@ async def on_callback(event):
                     [Button.inline(f"🗂 Other / uncategorized ({uncat})", b"adm_cat:0")]
                 )
             rows.append([Button.inline("➕ Add Category", b"adm_addcat")])
+            rows.append([Button.inline("🗑 Delete All Products", b"adm_delall")])
             rows.append(
                 [
                     Button.inline("Back", b"adm_shop", icon=PREMIUM_EMOJI_MAP.get("⬅️")),
@@ -7379,7 +7395,11 @@ async def on_callback(event):
             if not p:
                 await event.answer("Product not found.", alert=True)
                 return
-            await delete_product(pid)
+            try:
+                await delete_product(pid)
+            except ValueError:
+                await show("Product already removed.", admin_shop_buttons())
+                return
             await unregister_category_emoji(p.get("emoji_char"))
             await log_admin_action(
                 user_id, None, "shop_delete", None, f"pid={pid} name={p['name']}"
@@ -8545,8 +8565,7 @@ async def handler(event):
 STORE = Storefront(sys.modules[__name__], origin=setting("STORE_URL") or None,
                    shared=deployment.role in ("railway", "render"))
 SUPPLIERS = SupplierService(DB_PATH, encryption_key=setting("SUPPLIER_ENCRYPTION_KEY") or None, invalidate=invalidate_shop_cache)
-PRODUCT_MONITOR = ProductMonitor(SUPPLIERS, notify_admins)
-SUPPLIERS.product_monitor = PRODUCT_MONITOR
+PRODUCT_MONITOR = ProductMonitor(SUPPLIERS)
 SUPPLIER_PANEL = SupplierPanel(SUPPLIERS, sys.modules[__name__])
 
 
@@ -8564,7 +8583,6 @@ def run_bot():
             await initialize()
         else:
             await apply_settings_overrides()
-        await PRODUCT_MONITOR.init_db()
         print("Database initialized.")
 
         # Pre-fetch prices

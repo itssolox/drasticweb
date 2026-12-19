@@ -345,10 +345,13 @@ class Storefront:
                 )
             if not post and action == "admin-suppliers":
                 suppliers = await rows(
-                    "SELECT id,name,wallet_balance FROM wholesale_suppliers ORDER BY name"
+                    """SELECT s.id,s.name,s.wallet_balance,COUNT(p.id) AS listing_count,
+                       COALESCE(MAX(p.id),0) AS last_id FROM wholesale_suppliers s
+                       LEFT JOIN products p ON p.supplier_id=s.id GROUP BY s.id ORDER BY s.name"""
                 )
-                payments = await rows("""SELECT d.id,s.name,d.request_json,d.data FROM wholesale_deposits d
-                    JOIN wholesale_suppliers s ON s.id=d.supplier_id ORDER BY d.id DESC LIMIT 50""")
+                payments = await rows("""SELECT d.id,COALESCE(s.name,'Removed supplier #' || d.supplier_id) AS name,
+                    s.id IS NOT NULL AS connected,d.request_json,d.data FROM wholesale_deposits d
+                    LEFT JOIN wholesale_suppliers s ON s.id=d.supplier_id ORDER BY d.id DESC LIMIT 50""")
                 for r in payments:
                     r["amount"] = json.loads(r.pop("request_json"))["amount_usd"]
                     details = json.loads(r.pop("data") or "{}")
@@ -548,6 +551,25 @@ class Storefront:
             )
         elif action == "admin-category":
             note = str(await h.create_category(field(data, "name", 80)))
+        elif action in ("admin-delete-product", "admin-delete-all", "admin-remove-supplier"):
+            check(data.get("confirmed") is True, "Confirm removal first.")
+            try:
+                if action == "admin-delete-product":
+                    pid = integer(data.get("id"))
+                    await h.delete_product(pid)
+                    note = f"product={pid}"
+                elif action == "admin-delete-all":
+                    check(data.get("confirmation") == "DELETE", "Type DELETE to confirm.")
+                    count = integer(data.get("count"))
+                    await h.SUPPLIERS.delete_all_products(count, integer(data.get("last_id")))
+                    note = f"count={count}"
+                else:
+                    sid = integer(data.get("id"))
+                    count = integer(data.get("count"), minimum=0)
+                    await h.SUPPLIERS.remove_supplier(sid, count, integer(data.get("last_id"), minimum=0))
+                    note = f"supplier={sid} count={count}"
+            except ValueError as exc:
+                raise Problem(str(exc), 409) from None
         elif action == "admin-product-photo":
             pid = integer(data.get("id"))
             check(await h.get_product(pid), "Product not found.", 404)
@@ -575,7 +597,7 @@ class Storefront:
                     check(p and p["fulfillment"] == mode, "Product or delivery type changed.")
                     await db.execute(
                         """UPDATE products SET name=?,description=?,price_usd=?,price_inr=?,
-                        category_id=?,active=?,warranty_days=? WHERE id=?""",
+                        category_id=?,active=?,warranty_days=? WHERE id=? AND deleted_at IS NULL""",
                         (name, desc, usd, inr, category, active, warranty, pid),
                     )
                 else:

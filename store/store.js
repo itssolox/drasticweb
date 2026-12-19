@@ -560,12 +560,14 @@ function renderAdmin() {
   let body = '';
   if (tab === 'products') {
     body =
-      `<div class="row">${button('edit', 'Add product', 'primary')}${button('addcat', 'Add category')}</div>` +
+      `<div class="row">${button('edit', 'Add product', 'primary')}${button('addcat', 'Add category')}
+       ${admin.products.length ? button('delete-all', 'Delete all products', 'outline danger') : ''}</div>` +
       admin.products
         .map(
           (p) => `<div class="item spread">
    <div><h3>${esc(p.name)}</h3><small>${p.active ? 'Published' : 'Hidden'} · ${p.on_demand ? 'On demand' : p.stock + ' in stock'} · ${money(p.price_usd)} / ${money(p.price_inr, 'inr')}</small></div>
-   <div class="row">${!p.supplier && p.fulfillment === 'instant' ? button('stock', 'Add stock', 'outline', p.id) : ''}${button('edit', 'Edit', 'outline', p.id)}</div></div>`,
+   <div class="row">${!p.supplier && p.fulfillment === 'instant' ? button('stock', 'Add stock', 'outline', p.id) : ''}${button('edit', 'Edit', 'outline', p.id)}
+   ${button('delete-product', 'Delete product', 'outline danger', p.id)}</div></div>`,
         )
         .join('');
   } else if (tab === 'orders') {
@@ -601,7 +603,9 @@ function renderAdmin() {
       suppliers
         .map(
           (x) =>
-            `<div class="item spread"><div><h3>${esc(x.name)}</h3><small>${x.wallet_balance == null ? 'Balance unavailable' : money(x.wallet_balance)}</small></div><div class="row">${button('networks', 'Networks', 'outline', x.id)}${button('supplier', 'Fund wallet', 'primary', x.id)}</div></div>`,
+            `<div class="item spread"><div><h3>${esc(x.name)}</h3><small>${x.wallet_balance == null ? 'Balance unavailable' : money(x.wallet_balance)} · ${x.listing_count} imported</small></div>
+             <div class="row">${button('networks', 'Networks', 'outline', x.id)}${button('supplier', 'Fund wallet', 'primary', x.id)}
+             ${button('remove-supplier', 'Remove supplier', 'outline danger', x.id)}</div></div>`,
         )
         .join('') || '<p class="muted">Connect a wholesale supplier from the Telegram admin panel.</p>';
     body += payments
@@ -611,7 +615,8 @@ function renderAdmin() {
           name,
           amount,
           payment: p,
-        }) => `<div class="item stack"><div class="spread"><h3>#${id} · ${esc(name)} · ${money(amount)}</h3>${button('supplierrefresh', 'Refresh', 'outline', id)}</div><span>${esc(p.status || 'Awaiting supplier')}</span>
+          connected,
+        }) => `<div class="item stack"><div class="spread"><h3>#${id} · ${esc(name)} · ${money(amount)}</h3>${connected ? button('supplierrefresh', 'Refresh', 'outline', id) : ''}</div><span>${esc(p.status || 'Awaiting supplier')}</span>
    ${p.address ? `<div class="hint">Send exactly ${esc(p.pay_amount)} ${esc(p.pay_currency)} over ${esc(p.network)}<div class="code">${esc(p.address)}</div>Memo · ${esc(p.memo || 'None')}<br>Expires · ${esc(p.expires_at || 'Check supplier')}<br>Received · ${esc(p.actually_paid || 0)}<br>Fees · ${esc(JSON.stringify(p.fees || {}))}</div>` : ''}</div>`,
       )
       .join('');
@@ -677,6 +682,23 @@ async function page() {
     if (shop.user.admin) await adminPage();
     else app.innerHTML = '<p class="empty">Administrator access required.</p>';
   } else await accountPage();
+}
+function confirmRemoval(action, id) {
+  const all = action === 'delete-all';
+  const supplier = action === 'remove-supplier';
+  const item = supplier
+    ? admin.wholesale.suppliers.find((s) => s.id === +id)
+    : admin.products.find((p) => p.id === +id);
+  const label = all ? 'Delete all products' : supplier ? 'Remove supplier' : 'Delete product';
+  const message = all
+    ? `Delete all <b>${admin.products.length}</b> published, hidden and imported products and their unsold stock? Categories, suppliers and customer balances will be kept.`
+    : supplier
+      ? `Remove <b>${esc(item.name)}</b>, its saved API key, cached catalog and ${item.listing_count} imported listings with their unsold stock? The supplier account and wallet will be unaffected.`
+      : `Delete <b>${esc(item.name)}</b> and its unsold stock?`;
+  dialog(label, `<p>${message}</p><p>Past orders and delivered items will be kept. This cannot be undone.</p>
+    <form data-form="remove" data-kind="${action}" data-key="${id}">
+    ${all ? input('Type DELETE to confirm', 'confirmation', '', 'required pattern="DELETE" autocomplete="off"') : ''}
+    <div class="row">${button('close', 'Cancel')}<button type="submit" class="destructive">${label}</button></div></form>`);
 }
 async function adminSave(action, data) {
   await api('admin-' + action, data);
@@ -762,6 +784,10 @@ async function click(action, id) {
       );
     case 'supplierrefresh':
       return adminSave('supplier-refresh', { id: +id });
+    case 'delete-all':
+    case 'delete-product':
+    case 'remove-supplier':
+      return confirmRemoval(action, id);
     case 'edit':
       return editor(id);
     case 'methodedit':
@@ -844,6 +870,19 @@ async function formAction(form, d) {
       return page();
     case 'supplier':
       return adminSave('fund', { id: +key, amount: d.amount });
+    case 'remove': {
+      const data = { confirmed: true, id: +key };
+      if (kind === 'delete-all') {
+        data.confirmation = d.confirmation;
+        data.count = admin.products.length;
+        data.last_id = admin.products.at(-1).id;
+      } else if (kind === 'remove-supplier') {
+        const s = admin.wholesale.suppliers.find((s) => s.id === +key);
+        data.count = s.listing_count;
+        data.last_id = s.last_id;
+      }
+      return adminSave(kind, data);
+    }
     case 'customer': {
       const u = await api('admin-customer', { user: +d.user });
       return dialog(

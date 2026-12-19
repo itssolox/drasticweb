@@ -15,7 +15,6 @@ async def application(host):
         raise RuntimeError("Provide the existing SUPPLIER_ENCRYPTION_KEY on Render.")
     await host.init_db()
     await host.apply_settings_overrides()
-    await host.PRODUCT_MONITOR.init_db()
     app = await store.application()
 
     async def health(request):

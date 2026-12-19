@@ -1,29 +1,11 @@
-"""Product monitoring service for connected wholesale selling bot APIs.
-
-Tracks changes across:
-• 📝 Description
-• ⏳ Validity / Duration
-• 💰 Price
-• 🛡️ Warranty (with code detection & conflict rules)
-• 📦 Product Name
-
-Sends Telegram alerts to administrators on detected changes without duplicate notifications.
-"""
+"""Silent synchronization of imported wholesale listings."""
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
-import time
-from datetime import datetime, timezone
-from typing import Any, Callable, Coroutine
 
-logger = logging.getLogger("product_monitor")
-
-
-def now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+logger = logging.getLogger(__name__)
 
 
 def parse_warranty(name: str, field_days: int | None, desc: str = "") -> str:
@@ -233,236 +215,62 @@ def parse_validity(name: str, desc: str = "") -> str:
     return "Unknown"
 
 
-def format_price(price_usd: float, usd_inr_rate: float = 0.0) -> str:
-    """Format price showing ₹ if INR rate is configured, or $ USD."""
-    if usd_inr_rate and usd_inr_rate > 0:
-        price_inr = round(price_usd * usd_inr_rate, 2)
-        return f"₹{price_inr:.0f} (${price_usd:.2f})"
-    return f"${price_usd:.2f}"
-
-
-def format_change_notification(
-    product_name: str,
-    changes: dict[str, tuple[str, str]],
-    detected_at: str,
-) -> str:
-    """Format notification showing only fields that actually changed."""
-    lines = [
-        "🔔 **PRODUCT UPDATED**",
-        f"📦 **{product_name}**",
-    ]
-    field_order = ["price", "validity", "warranty", "name", "description"]
-    field_labels = {
-        "price": "💰 Price",
-        "validity": "⏳ Validity",
-        "warranty": "🛡️ Warranty",
-        "name": "📦 Name",
-        "description": "📝 Description",
-    }
-    for key in field_order:
-        if key in changes:
-            old_val, new_val = changes[key]
-            lines.append(f"{field_labels[key]}: {old_val} → {new_val}")
-
-    lines.append(f"🕒 {detected_at}")
-    return "\n".join(lines)
+def warranty_days(product):
+    """Prefer a supplied day count. Infer whole days from a code when absent or zero."""
+    raw = product.get("warranty_days")
+    if raw not in (None, ""):
+        if isinstance(raw, bool) or not re.fullmatch(r"[0-9]+", str(raw)):
+            raise ValueError("Invalid supplier warranty.")
+        days = int(raw)
+        if days > 36500:
+            raise ValueError("Invalid supplier warranty.")
+        if days:
+            return days
+    name, desc = product["name"], product.get("description") or ""
+    label = parse_warranty(name, None, desc)
+    if label == "Full Warranty":
+        label = parse_validity(name, desc)
+    match = re.fullmatch(r"(\d+) (Day|Month|Year)s?", label)
+    if match:
+        days = int(match[1]) * {"Day": 1, "Month": 30, "Year": 365}[match[2]]
+        if days <= 36500:
+            return days
+    if label == "Unknown" and raw in (None, ""):
+        return None
+    return 0
 
 
 class ProductMonitor:
-    def __init__(self, supplier_service, notify_admin_func: Callable[[str], Coroutine]):
+    def __init__(self, supplier_service):
         self.s = supplier_service
-        self.notify = notify_admin_func
-        self._running = False
-        self._interval = 300  # Default 5 minutes
         self._lock = asyncio.Lock()
 
-    async def init_db(self):
-        """Create monitored_products table if it doesn't exist."""
-        async with self.s.db() as db:
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS monitored_products (
-                    supplier_id INTEGER NOT NULL,
-                    remote_id INTEGER NOT NULL,
-                    name TEXT NOT NULL,
-                    description TEXT NOT NULL,
-                    price_usd REAL NOT NULL,
-                    validity TEXT NOT NULL,
-                    warranty TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY(supplier_id, remote_id)
-                )
-            """)
-
-    async def process_products(
-        self, sid: int, products: list[dict], usd_inr_rate: float = 0.0
-    ) -> int:
-        """Process a list of products for a supplier, detect changes against DB snapshots,
-
-        send alerts for changed fields, and update the baseline.
-        """
-        if not isinstance(products, list):
-            return 0
-
-        async with self._lock:
-            rows = await self.s.rows(
-                "SELECT * FROM monitored_products WHERE supplier_id=?", (sid,)
-            )
-            existing_map = {row["remote_id"]: row for row in rows}
-
-            updated_count = 0
-            detected_time = now_iso()
-
-            for p in products:
-                if not isinstance(p, dict) or not p.get("id"):
-                    continue
-
-                rid = p["id"]
-                name = str(p.get("name", "")).strip()
-                desc = str(p.get("description", "")).strip()
-                price_usd = float(p.get("price_usd") or 0.0)
-                warranty_days = p.get("warranty_days")
-
-                validity = parse_validity(name, desc)
-                warranty = parse_warranty(name, warranty_days, desc)
-
-                if rid not in existing_map:
-                    # Initial baseline: record without notifying
-                    await self.s.write(
-                        """INSERT OR REPLACE INTO monitored_products
-                           (supplier_id, remote_id, name, description, price_usd, validity, warranty, updated_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            sid,
-                            rid,
-                            name,
-                            desc,
-                            price_usd,
-                            validity,
-                            warranty,
-                            detected_time,
-                        ),
-                    )
-                    existing_map[rid] = {
-                        "name": name,
-                        "description": desc,
-                        "price_usd": price_usd,
-                        "validity": validity,
-                        "warranty": warranty,
-                    }
-                    continue
-
-                old = existing_map[rid]
-                changes = {}
-
-                # 1. Name change
-                if old["name"] != name:
-                    changes["name"] = (old["name"], name)
-
-                # 2. Description change
-                if old["description"] != desc:
-                    old_desc_prev = (
-                        old["description"][:100] + "…"
-                        if len(old["description"]) > 100
-                        else old["description"]
-                    )
-                    new_desc_prev = (
-                        desc[:100] + "…" if len(desc) > 100 else desc
-                    )
-                    changes["description"] = (
-                        old_desc_prev or "(Empty)",
-                        new_desc_prev or "(Empty)",
-                    )
-
-                # 3. Price change
-                if abs(float(old["price_usd"]) - price_usd) >= 0.0001:
-                    old_p_str = format_price(float(old["price_usd"]), usd_inr_rate)
-                    new_p_str = format_price(price_usd, usd_inr_rate)
-                    changes["price"] = (old_p_str, new_p_str)
-
-                # 4. Validity change
-                if old["validity"] != validity:
-                    changes["validity"] = (old["validity"], validity)
-
-                # 5. Warranty change
-                if old["warranty"] != warranty:
-                    changes["warranty"] = (old["warranty"], warranty)
-
-                if changes:
-                    msg = format_change_notification(name, changes, detected_time)
-                    try:
-                        await self.notify(msg)
-                    except Exception as exc:
-                        logger.warning("Failed to send product change notification: %s", exc)
-
-                    await self.s.write(
-                        """UPDATE monitored_products
-                           SET name=?, description=?, price_usd=?, validity=?, warranty=?, updated_at=?
-                           WHERE supplier_id=? AND remote_id=?""",
-                        (
-                            name,
-                            desc,
-                            price_usd,
-                            validity,
-                            warranty,
-                            detected_time,
-                            sid,
-                            rid,
-                        ),
-                    )
-                    existing_map[rid] = {
-                        "name": name,
-                        "description": desc,
-                        "price_usd": price_usd,
-                        "validity": validity,
-                        "warranty": warranty,
-                    }
-                    updated_count += 1
-
-            return updated_count
-
-    async def scan_supplier(self, sid: int) -> int:
-        """Scan products for a single supplier using read-only API call."""
-        supplier = await self.s.supplier(sid)
-        if not supplier or not supplier.get("enabled"):
-            return 0
-
-        usd_inr_rate = float(supplier.get("usd_inr_rate") or 0.0)
-
-        # Strictly read-only API call
-        data = await self.s.call(sid, "GET", "/products?lang=en")
-        products = data.get("products")
-        return await self.process_products(sid, products, usd_inr_rate)
-
     async def scan_all_suppliers(self):
-        """Scan all active wholesale suppliers for product updates."""
-        try:
-            suppliers = await self.s.rows(
-                "SELECT id FROM wholesale_suppliers WHERE enabled=1"
-            )
-            for s in suppliers:
+        """Use the same validated, atomic sync as the supplier admin panel."""
+        synced = failed = 0
+        async with self._lock:
+            suppliers = await self.s.rows("SELECT id FROM wholesale_suppliers WHERE enabled=1")
+            for supplier in suppliers:
+                sid = supplier["id"]
                 try:
-                    await self.scan_supplier(s["id"])
+                    await self.s.sync(sid)
+                    synced += 1
                 except Exception as exc:
-                    logger.warning(
-                        "Product monitor error on supplier %s (%s)",
-                        s["id"],
-                        type(exc).__name__,
-                    )
-        except Exception as exc:
-            logger.warning("Product monitor scan failed: %s", exc)
+                    failed += 1
+                    logger.warning("Catalog sync failed for supplier %s (%s)", sid, type(exc).__name__)
+                    try:
+                        await self.s.write(
+                            "UPDATE wholesale_suppliers SET last_error=? WHERE id=?",
+                            ("Catalog sync failed. Check the connection and API key.", sid),
+                        )
+                    except Exception:
+                        logger.warning("Could not record sync status for supplier %s", sid)
+        return synced, failed
 
-    async def worker(self, interval: int = 300):
-        """Background monitoring worker loop."""
-        self._interval = interval
-        await self.init_db()
-        await asyncio.sleep(15)
-
+    async def worker(self, interval=300):
         while True:
             try:
                 await self.scan_all_suppliers()
-            except asyncio.CancelledError:
-                raise
             except Exception as exc:
-                logger.error("Product monitor loop exception: %s", exc)
-
-            await asyncio.sleep(self._interval)
+                logger.warning("Catalog monitor unavailable (%s)", type(exc).__name__)
+            await asyncio.sleep(interval)

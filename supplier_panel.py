@@ -77,6 +77,7 @@ class SupplierPanel:
             [button("Rename", f"wa:rename:{sid}"), button("Security settings", f"wa:security:{sid}")],
             [button("Pause sales" if s["enabled"] else "Enable sales", f"wa:toggle:{sid}")],
             [Button.url("API documentation", s["base_url"] + "/api/swagger/")],
+            [button("🗑 Remove Supplier", f"wa:remove:{sid}")],
             [button("All suppliers", "wa:home:0")],
         ]
         return text, rows
@@ -90,7 +91,7 @@ class SupplierPanel:
             rows = []
             for row in records[:8]:
                 p = json.loads(row["data"])
-                label = f"{p['name'][:45]} · ${p['price_usd']:.2f}"
+                label = f"{p['name'][:45]} · ${money(p['price_usd']):.2f}"
                 if not row["available"]:
                     label = "Unavailable/test · " + label
                 rows.append([button(label, f"wa:remote:{sid}:{row['remote_id']}")])
@@ -111,8 +112,8 @@ class SupplierPanel:
             raise ValueError("Product not found. Sync the catalog first.")
         p = json.loads(row["data"])
         local = await self.s.one("SELECT id FROM products WHERE supplier_id=? AND supplier_product_id=?", (sid, rid))
-        text = (f"{p['name']}\nSupplier product #{rid}\n\n{p.get('description', '')[:1700]}\n\n"
-                f"Wholesale cost: ${p['price_usd']:.6f}\nPricing: {p.get('pricing_type', 'standard')}\n"
+        text = (f"{p['name']}\nSupplier product #{rid}\n\n{(p.get('description') or '')[:1700]}\n\n"
+                f"Wholesale cost: ${money(p['price_usd']):.6f}\nPricing: {p.get('pricing_type', 'standard')}\n"
                 f"Stock: {p.get('stock') if p.get('stock') is not None else 'On demand'}\n"
                 f"Delivery: {p['delivery_type']}\nWarranty: {p.get('warranty_days', 0)} days\n")
         for tier in p.get("price_tiers", [])[:8]:
@@ -147,6 +148,7 @@ class SupplierPanel:
             [button("How to use", f"adm_rehowto:{pid}"), button("Learn more", f"adm_relearn:{pid}")],
             [button("Product image", f"adm_reimg:{pid}")],
             [button("Supplier catalog entry", f"wa:remote:{p['supplier_id']}:{p['supplier_product_id']}")],
+            [button("🗑 Delete Product", f"adm_delprod:{pid}")],
             [button("Supplier", f"wa:view:{p['supplier_id']}")],
         ]
         return text, rows
@@ -247,6 +249,23 @@ class SupplierPanel:
             return "Connect wholesaler\n\nSend a name for this supplier, for example VenteBot.", [[button("Cancel", "wa:home:0")]]
         if action == "view":
             return await self.supplier_view(sid)
+        if action == "remove":
+            supplier = await self.s.supplier(sid)
+            selection = await self.s.listing_count(sid)
+            count, last_id = selection["n"], selection["last_id"]
+            return (
+                f"Remove {supplier['name']}?\n\nThis deletes the saved API key, cached catalog, "
+                f"{count} imported listings and their unsold stock. Past orders are kept. "
+                "The external supplier account and wallet are unaffected.",
+                [[button("Cancel", f"wa:view:{sid}")],
+                 [button("Confirm removal", f"wa:removeok:{sid}:{count}:{last_id}")]],
+            )
+        if action == "removeok":
+            count, last_id = int(parts[3]), int(parts[4])
+            await self.s.remove_supplier(sid, count, last_id)
+            await self.audit(uid, "remove", sid)
+            text, rows = await self.home()
+            return "Supplier removed.\n\n" + text, rows
         if action in ("balance", "sync"):
             if action == "balance":
                 await self.s.balance(sid)
@@ -307,7 +326,7 @@ class SupplierPanel:
             messages = {
                 "key": "Send the complete replacement API key from the same supplier account. The key message will be deleted where Telegram permits.",
                 "rename": "Send the new supplier name (1–80 characters).",
-                "pricing": "Send default markup percentage and optional INR import rate, separated by a space.\nExample: 20 90\nUse 20 0 to set INR prices manually.\n\nThese defaults only calculate initial prices for new imports. You can set each product's USD and INR selling prices yourself. No conversion rate is required for INR sales.",
+                "pricing": "Send default markup percentage and optional INR import rate, separated by a space.\nExample: 20 90\nUse 20 0 to set INR prices manually.\n\nDefault prices follow wholesale cost changes. You can set custom USD and INR selling prices per product.",
                 "allowlist": "Send up to 20 public IPs or CIDR ranges, separated by spaces, or 'clear'. Include the bot server's public outgoing IP to keep API access. You will review the list before saving.",
             }
             return f"{supplier['name']}\n\n" + messages[action], [[button("Cancel", f"wa:view:{sid}")]]
@@ -479,7 +498,6 @@ class SupplierPanel:
         return True
 
     async def worker(self):
-        last_sync = 0
         while True:
             try:
                 # Finish existing purchases even if new sales have been paused.
@@ -495,13 +513,6 @@ class SupplierPanel:
                         continue
                     await self.s.write("UPDATE wholesale_orders SET notified_state=? WHERE order_id=?", (row["notification"], row["order_id"]))
                     await self.h.notify_admins(f"Supplier order #{row['order_id']}: {row['state']}", buttons=[[button("View order", f"wa:order:{row['order_id']}")]])
-                if time.monotonic() - last_sync >= 300:
-                    last_sync = time.monotonic()
-                    for supplier in await self.s.rows("SELECT id FROM wholesale_suppliers WHERE enabled=1"):
-                        try:
-                            await self.s.sync(supplier["id"])
-                        except (SupplierError, ValueError, KeyError, TypeError):
-                            await self.s.write("UPDATE wholesale_suppliers SET last_error=? WHERE id=?", ("Catalog sync failed. Check the connection and API key.", supplier["id"]))
                 await self.s.write("DELETE FROM wholesale_checkouts WHERE expires<? AND token NOT IN (SELECT checkout_token FROM wholesale_orders)", (time.time() - 86400,))
             except asyncio.CancelledError:
                 raise

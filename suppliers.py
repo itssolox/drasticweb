@@ -20,6 +20,7 @@ from urllib.parse import urlsplit, quote
 import aiohttp
 import d1_database as database
 from d1_database import statement as sql, retry_conflicts
+from product_monitor import warranty_days
 from cryptography.fernet import Fernet, InvalidToken
 
 VENTE_URL = "https://ventetelegrambotrailway-production.up.railway.app"
@@ -137,13 +138,12 @@ class VenteAPI:
 
 
 class SupplierService:
-    def __init__(self, db_path, *, api=None, encryption_key=None, invalidate=None, product_monitor=None):
+    def __init__(self, db_path, *, api=None, encryption_key=None, invalidate=None):
         self.db_path = str(db_path)
         self.api = api or VenteAPI()
         self._key = encryption_key
         self._fernet = None
         self.invalidate = invalidate or (lambda: None)
-        self.product_monitor = product_monitor
         self._order_locks = {}
         self._sync_locks = {}
 
@@ -206,6 +206,7 @@ class SupplierService:
                 "supplier_id": "INTEGER", "supplier_product_id": "INTEGER",
                 "supplier_cost_usd": "REAL", "supplier_stock": "INTEGER",
                 "supplier_delivery": "TEXT", "supplier_available": "INTEGER NOT NULL DEFAULT 0",
+                "supplier_snapshot": "TEXT", "deleted_at": "TEXT",
             }.items():
                 if name not in cols:
                     await db.execute(f"ALTER TABLE products ADD COLUMN {name} {definition}")
@@ -244,6 +245,72 @@ class SupplierService:
         if not result:
             raise ValueError("Supplier not found.")
         return result
+
+    async def listing_count(self, sid=None):
+        query = "SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS last_id FROM products WHERE deleted_at IS NULL"
+        if sid is not None:
+            return await self.one(query + " AND supplier_id=?", (sid,))
+        return await self.one(query)
+
+    async def delete_product(self, pid):
+        return await self._remove_listings("id=?", (pid,), 1, pid)
+
+    async def delete_all_products(self, count, last_id):
+        if count < 1:
+            raise ValueError("There are no products to delete.")
+        return await self._remove_listings("1=1", (), count, last_id)
+
+    async def remove_supplier(self, sid, count, last_id):
+        return await self._remove_listings("supplier_id=?", (sid,), count, last_id, sid=sid)
+
+    @retry_conflicts
+    async def _remove_listings(self, condition, params, count, last_id, *, sid=None):
+        """Remove a confirmed catalog selection without losing purchases or their guides."""
+        where = f"deleted_at IS NULL AND {condition}"
+        ids = f"SELECT id FROM products WHERE {where}"
+        async with self.db() as db:
+            selection = await (await db.execute(
+                f"SELECT COUNT(*),COALESCE(MAX(id),0) FROM products WHERE {where}", params
+            )).fetchone()
+            if tuple(selection) != (count, last_id):
+                raise ValueError("The product list changed. Refresh and confirm again.")
+            if sid is not None:
+                if not await (await db.execute("SELECT id FROM wholesale_suppliers WHERE id=?", (sid,))).fetchone():
+                    raise ValueError("Supplier not found.")
+                pending = await (await db.execute(
+                    """SELECT 1 FROM wholesale_orders WHERE supplier_id=? AND state NOT IN ('completed','refunded')
+                       UNION ALL SELECT 1 FROM wholesale_deposits WHERE supplier_id=? AND
+                       LOWER(COALESCE(json_extract(data,'$.status'),'')) NOT IN
+                       ('finished','completed','credited','paid','confirmed','failed','expired','cancelled','canceled','refunded')
+                       LIMIT 1""", (sid, sid)
+                )).fetchone()
+                if pending:
+                    raise ValueError("Finish pending supplier orders and refresh open deposits before removal.")
+            tables = {r[0] for r in await (await db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('store_artwork','monitored_products')"
+            )).fetchall()}
+            statements = [
+                sql(f"DELETE FROM product_items WHERE status='available' AND product_id IN ({ids})", params),
+                sql(f"DELETE FROM product_stock_subscriptions WHERE product_id IN ({ids})", params),
+                sql(f"DELETE FROM wholesale_checkouts WHERE product_id IN ({ids}) AND token NOT IN "
+                    "(SELECT checkout_token FROM wholesale_orders)", params),
+            ]
+            if "store_artwork" in tables:
+                statements.append(sql(f"DELETE FROM store_artwork WHERE product_id IN ({ids})", params))
+            # Keep only rows referenced by orders, detached so the same item can be reimported.
+            statements.extend([
+                sql(f"DELETE FROM products WHERE {where} AND id NOT IN (SELECT product_id FROM orders)", params),
+                sql("UPDATE products SET deleted_at=?, active=0, supplier_id=NULL, supplier_product_id=NULL, "
+                    f"supplier_available=0, supplier_snapshot=NULL, image_file_id=NULL WHERE {where}", (now(), *params)),
+            ])
+            if sid is not None:
+                statements.append(sql("DELETE FROM wholesale_catalog WHERE supplier_id=?", (sid,)))
+                if "monitored_products" in tables:
+                    statements.append(sql("DELETE FROM monitored_products WHERE supplier_id=?", (sid,)))
+                statements.append(sql("DELETE FROM wholesale_suppliers WHERE id=?", (sid,), 1))
+            await db.batch(statements, guarded=True)
+        self.invalidate()
+        return count
 
     async def call(self, supplier_id, method, path, payload=None):
         supplier = await self.supplier(supplier_id)
@@ -285,12 +352,20 @@ class SupplierService:
         await self.write("UPDATE wholesale_suppliers SET wallet_balance=?,checked_at=?,last_error=NULL WHERE id=?", (balance, now(), sid))
         return balance
 
+    @staticmethod
+    def listing(p, supplier):
+        price = money(money(p["price_usd"]) * (1 + money(supplier["markup_percent"]) / 100), 2)
+        inr = money(price * money(supplier["usd_inr_rate"]), 2)
+        return dict(name=p["name"].strip(), description=p.get("description"),
+                    warranty=warranty_days(p), usd=float(price), inr=float(inr))
+
     async def sync(self, sid):
         async with self._sync_locks.setdefault(sid, asyncio.Lock()):
             data = await self.call(sid, "GET", "/products?lang=en")
             products = data.get("products")
             if not isinstance(products, list):
                 raise SupplierError("Supplier returned an invalid catalog.")
+            supplier = await self.supplier(sid)
             clean, seen = [], set()
             for p in products:
                 if not isinstance(p, dict) or type(p.get("id")) is not int or p["id"] < 1 or p["id"] in seen:
@@ -298,6 +373,8 @@ class SupplierService:
                 seen.add(p["id"])
                 if not isinstance(p.get("name"), str) or not p["name"].strip():
                     raise SupplierError("Supplier returned an invalid product name.")
+                if p.get("description") is not None and not isinstance(p["description"], str):
+                    raise SupplierError("Supplier returned an invalid product description.")
                 cost = float(money(p["price_usd"]))
                 stock = p.get("stock")
                 if stock is not None and (type(stock) is not int or stock < 0):
@@ -306,9 +383,9 @@ class SupplierService:
                     raise SupplierError("Supplier returned an unsupported delivery type.")
                 # Unknown/test products stay available for admin inspection only.
                 allowed = p.get("api_test") is False and p["delivery_type"] != "api_test"
-                clean.append((p, cost, stock, int(allowed)))
-            catalog = json.dumps([dict(data=p, cost=cost, stock=stock, available=allowed)
-                                  for p, cost, stock, allowed in clean])
+                clean.append(dict(data=p, cost=cost, stock=stock, available=int(allowed),
+                                  listing=self.listing(p, supplier)))
+            catalog = json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
             async with self.db() as db:
                 await db.batch([
                     sql("UPDATE wholesale_catalog SET available=0 WHERE supplier_id=?", (sid,)),
@@ -317,20 +394,33 @@ class SupplierService:
                         "SELECT ?,json_extract(value,'$.data.id'),json_extract(value,'$.data'),json_extract(value,'$.available') "
                         "FROM json_each(?) WHERE true ON CONFLICT(supplier_id,remote_id) "
                         "DO UPDATE SET data=excluded.data,available=excluded.available", (sid, catalog)),
-                    sql("UPDATE products SET supplier_cost_usd=json_extract(j.value,'$.cost'), "
-                        "supplier_stock=json_extract(j.value,'$.stock'), "
-                        "supplier_delivery=json_extract(j.value,'$.data.delivery_type'), "
-                        "supplier_available=json_extract(j.value,'$.available') "
-                        "FROM json_each(?) AS j WHERE supplier_id=? AND supplier_product_id=json_extract(j.value,'$.data.id')", (catalog, sid)),
-                    sql("UPDATE wholesale_suppliers SET synced_at=?,last_error=NULL WHERE id=?", (now(), sid)),
+                    # Only changed supplier fields replace local copy. Custom selling
+                    # prices stay fixed. Default prices follow wholesale cost changes.
+                    sql("""UPDATE products SET
+                        name=CASE WHEN json_extract(supplier_snapshot,'$.name') IS NOT json_extract(src.info,'$.name')
+                            THEN json_extract(src.info,'$.name') ELSE name END,
+                        description=CASE WHEN json_extract(supplier_snapshot,'$.description') IS NOT json_extract(src.info,'$.description')
+                            THEN COALESCE(json_extract(src.info,'$.description'),description) ELSE description END,
+                        warranty_days=CASE WHEN json_extract(supplier_snapshot,'$.warranty') IS NOT json_extract(src.info,'$.warranty')
+                            THEN COALESCE(json_extract(src.info,'$.warranty'),warranty_days) ELSE warranty_days END,
+                        price_usd=CASE WHEN src.cost!=supplier_cost_usd AND price_usd>0
+                            AND price_usd=COALESCE(json_extract(supplier_snapshot,'$.usd'),ROUND(supplier_cost_usd*(1+?/100.0),2))
+                            THEN json_extract(src.info,'$.usd') ELSE price_usd END,
+                        price_inr=CASE WHEN src.cost!=supplier_cost_usd AND price_inr>0 AND ?>0
+                            AND price_inr=COALESCE(json_extract(supplier_snapshot,'$.inr'),ROUND(ROUND(supplier_cost_usd*(1+?/100.0),2)*?,2))
+                            THEN json_extract(src.info,'$.inr') ELSE price_inr END,
+                        supplier_snapshot=src.info,supplier_cost_usd=src.cost,supplier_stock=src.stock,
+                        supplier_delivery=src.delivery,supplier_available=src.available
+                        FROM (SELECT json_extract(value,'$.listing') AS info, json_extract(value,'$.cost') AS cost,
+                            json_extract(value,'$.stock') AS stock, json_extract(value,'$.data.id') AS rid,
+                            json_extract(value,'$.data.delivery_type') AS delivery,
+                            json_extract(value,'$.available') AS available FROM json_each(?)) AS src
+                        WHERE supplier_id=? AND supplier_product_id=src.rid""",
+                        (supplier["markup_percent"], supplier["usd_inr_rate"], supplier["markup_percent"],
+                         supplier["usd_inr_rate"], catalog, sid)),
+                    sql("UPDATE wholesale_suppliers SET synced_at=?,last_error=NULL WHERE id=?", (now(), sid), 1),
                 ])
             self.invalidate()
-            if self.product_monitor:
-                try:
-                    s_info = await self.supplier(sid)
-                    await self.product_monitor.process_products(sid, products, float(s_info.get("usd_inr_rate") or 0.0))
-                except Exception:
-                    pass
             return len(clean)
 
     async def import_product(self, sid, remote_id):
@@ -339,15 +429,22 @@ class SupplierService:
         if not row:
             raise ValueError("This product is unavailable or is an API test product.")
         p = json.loads(row["data"])
-        price = money(money(p["price_usd"]) * (1 + money(supplier["markup_percent"]) / 100), 2)
-        inr = money(price * money(supplier["usd_inr_rate"]), 2)
+        listing = self.listing(p, supplier)
         async with self.db() as db:
             results = await db.batch([
-                sql("INSERT OR IGNORE INTO products(name,description,price_usd,price_inr,active,created_at,fulfillment,supplier_id,supplier_product_id,supplier_cost_usd,supplier_stock,supplier_delivery,supplier_available) VALUES(?,?,?,?,0,?,'supplier',?,?,?,?,?,1)",
-                    (p["name"], p.get("description", ""), float(price), float(inr), now(), sid, remote_id, float(money(p["price_usd"])), p.get("stock"), p["delivery_type"])),
+                sql("""INSERT OR IGNORE INTO products(name,description,price_usd,price_inr,active,created_at,
+                    fulfillment,supplier_id,supplier_product_id,supplier_cost_usd,supplier_stock,supplier_delivery,
+                    supplier_available,warranty_days,supplier_snapshot)
+                    SELECT ?,?,?,?,0,?,'supplier',?,?,?,?,?,1,?,? FROM wholesale_catalog
+                    WHERE supplier_id=? AND remote_id=? AND available=1 AND data=?""",
+                    (listing["name"], listing["description"] or "", listing["usd"], listing["inr"], now(),
+                     sid, remote_id, float(money(p["price_usd"])), p.get("stock"), p["delivery_type"],
+                     listing["warranty"] or 0, json.dumps(listing), sid, remote_id, row["data"])),
                 sql("SELECT id FROM products WHERE supplier_id=? AND supplier_product_id=?", (sid, remote_id)),
             ])
             row = await results[-1].fetchone()
+            if not row:
+                raise ValueError("Catalog changed. Open the supplier again.")
         self.invalidate()
         return row[0]
 
@@ -506,8 +603,12 @@ class SupplierService:
         await self.supplier(sid)
         body = {"amount_usd": float(amount), "network": "BEP20", "idempotency_key": "fund-" + uuid.uuid4().hex,
                 "reference": f"shop_supplier_{sid}"}
-        did = await self.write("INSERT INTO wholesale_deposits(supplier_id,request_json,created_at) VALUES(?,?,?)", (sid, json.dumps(body), now()))
-        return did
+        async with self.db() as db:
+            result = await db.execute("INSERT INTO wholesale_deposits(supplier_id,request_json,created_at) "
+                                      "SELECT id,?,? FROM wholesale_suppliers WHERE id=?", (json.dumps(body), now(), sid))
+            if not result.rowcount:
+                raise ValueError("Supplier not found.")
+            return result.lastrowid
 
     async def refresh_deposit(self, did):
         row = await self.one("SELECT * FROM wholesale_deposits WHERE id=?", (did,))

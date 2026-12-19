@@ -752,14 +752,32 @@ label.tick {
 .danger {
   color: var(--danger);
 }
+.destructive,
+.destructive:hover:not(:disabled) {
+  background: #b42345;
+  color: white;
+}
 .item,
 .panel {
   padding: 20px;
   overflow-wrap: anywhere;
 }
+.item.spread,
 .item .spread,
 .panel .spread {
   flex-wrap: wrap;
+}
+.item.spread > .row {
+  gap: 8px;
+}
+@media (max-width: 600px) {
+  .item.spread > .row {
+    width: 100%;
+  }
+  .item.spread > .row button {
+    padding: 9px 10px;
+    font-size: 0.82rem;
+  }
 }
 .account {
   background: var(--tint);
